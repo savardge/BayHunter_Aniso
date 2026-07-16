@@ -465,12 +465,23 @@ class JointTarget(object):
         rho = kwargs.pop('rho', vp * 0.32 + 0.77)
         psi2amp = kwargs.pop('psi2amp')
         psi2azi = kwargs.pop('psi2azi')
-        c1 = psi2amp * np.cos(2*psi2azi)
-        c2 = psi2amp * np.sin(2*psi2azi)
+        radial = getattr(self, 'radial_anisotropy', False)
+        if radial:
+            # RADIAL anisotropy: psi2amp holds a SIGNED per-layer gamma = (Vsh-Vsv)/Vsv.
+            # Love targets ('l*' refs) are forwarded on the Vsh model, Rayleigh (and RF)
+            # targets on Vsv = vs. vp/rho stay tied to Vsv (SH is insensitive to Vp).
+            # No azimuthal 2-psi terms in this mode.
+            vsh = vs * (1.0 + psi2amp)
+            c1 = np.zeros(len(vs))
+            c2 = np.zeros(len(vs))
+        else:
+            c1 = psi2amp * np.cos(2*psi2azi)
+            c2 = psi2amp * np.sin(2*psi2azi)
 
         logL = 0
         for n, target in enumerate(self.targets):
-            target.moddata.calc_synth(h=h, vp=vp, vs=vs, rho=rho,
+            vs_t = vsh if (radial and target.ref.startswith('l')) else vs
+            target.moddata.calc_synth(h=h, vp=vp, vs=vs_t, rho=rho,
                                       c1=c1, c2=c2, **kwargs)
 
             if not target._moddata_valid():

@@ -71,6 +71,18 @@ class SingleChain(object):
                                sharednoise, sharedvpvs, sharedtemperatures,
                                sharedlikes_current)
 
+        # RADIAL anisotropy mode: the psi2amp model block holds a SIGNED per-layer
+        # gamma = (Vsh - Vsv)/Vsv (psi2azi is unused); Love targets are forwarded on
+        # Vsh = vs*(1+gamma), Rayleigh targets on Vsv = vs (see JointTarget.evaluate).
+        # Mutually exclusive with azimuthal_anisotropy.
+        # MUST be set BEFORE _init_model_and_currentvalues(): that call evaluates the starting
+        # model, and without radial_anisotropy the targets would treat the psi2amp block as an
+        # AZIMUTHAL amplitude (c1/c2) instead of gamma for the initial likelihood.
+        self.radial = bool(self.initparams.get('radial_anisotropy', False))
+        if self.initparams['azimuthal_anisotropy'] and self.radial:
+            raise ValueError("azimuthal_anisotropy and radial_anisotropy are mutually exclusive")
+        self.targets.radial_anisotropy = self.radial   # evaluate() dispatches Vsh to Love targets
+
         # init model and values
         self._init_model_and_currentvalues()
 
@@ -78,11 +90,16 @@ class SingleChain(object):
         self.modelmods = ['vsmod', 'zvmod', 'birth', 'death']
         self.noisemods = [] if len(self.noiseinds) == 0 else ['noise']
         self.vpvsmods = [] if type(self.priors['vpvs']) == float else ['vpvs']
-        self.anisomods = [] if self.initparams['azimuthal_anisotropy'] == False else ['aniso_birth','aniso_death','aniso_ampmod','aniso_dirmod']
+        if self.initparams['azimuthal_anisotropy']:
+            self.anisomods = ['aniso_birth','aniso_death','aniso_ampmod','aniso_dirmod']
+        elif self.radial:
+            self.anisomods = ['aniso_birth','aniso_death','aniso_ampmod']  # no azimuth updates
+        else:
+            self.anisomods = []
         self.modifications = self.modelmods + self.noisemods + self.vpvsmods + self.anisomods
 
         nmods = len(self.propdist)
-        if self.initparams['azimuthal_anisotropy']:
+        if self.initparams['azimuthal_anisotropy'] or self.radial:
             # +3 because of anisotropic steps (birth/death, anisamp, anisoazi)
             nmods += 3
         self.accepted = np.zeros(nmods)
@@ -152,7 +169,21 @@ class SingleChain(object):
 
             z_vnoi.sort()
             vs[(z_vnoi>50.)*(vs<4.0)] = 4.0
-            model = np.concatenate((vs, z_vnoi, np.zeros(len(vs)), np.zeros(len(vs))))
+            psi2amp0 = np.zeros(len(vs))
+            # RADIAL: overdisperse the gamma dimension across chains. All-zero starts mean every
+            # chain must reach the anisotropic mode through aniso_birth acceptance alone, so the
+            # gamma dimension is NOT overdispersed at t=0 and chains can collectively miss a
+            # genuinely anisotropic basin (multimodality risk; see radial-anisotropy notes).
+            # Odd-indexed chains therefore start with a few random gamma!=0 layers, drawn from the
+            # radial prior -- the standard "start from dispersed points" convergence practice.
+            if (self.initparams.get('radial_anisotropy', False)
+                    and self.initparams.get('radial_overdisperse', True)
+                    and (self.chainidx % 2 == 1)):
+                glo, ghi = self.priors.get('radial', (-0.35, 0.35))
+                k = self.rstate.randint(1, max(2, len(vs) // 2 + 1))     # a few layers, not all
+                idx = self.rstate.choice(len(vs), size=min(k, len(vs)), replace=False)
+                psi2amp0[idx] = self.rstate.uniform(glo, ghi, size=len(idx))
+            model = np.concatenate((vs, z_vnoi, psi2amp0, np.zeros(len(vs))))
 
             if self._validmodel(model):
                 return model
@@ -364,7 +395,9 @@ exponential law. Explicitly state a noise reference for your user target \
     
     def _model_azianiso_ampchange(self, model):
         n, vs_vnoi, z_vnoi, psi2amp, psi2azi = Model.split_modelparams(model)
-        ind = np.where(psi2amp>0.)[0] # only update layers with anisotropy
+        # anisotropic layers: psi2amp!=0 (radial gamma is SIGNED; azimuthal amps are >=0, so
+        # !=0 is equivalent there)
+        ind = np.where(psi2amp != 0.)[0]
         if len(ind)==0:
             return np.zeros(len(model))
         ind = self.rstate.choice(ind)
@@ -376,7 +409,7 @@ exponential law. Explicitly state a noise reference for your user target \
         
     def _model_azianiso_azichange(self, model):
         n, vs_vnoi, z_vnoi, psi2amp, psi2azi = Model.split_modelparams(model)
-        ind = np.where(psi2amp>0.)[0]
+        ind = np.where(psi2amp != 0.)[0]
         if len(ind)==0:
             return np.zeros(len(model))
         ind = self.rstate.choice(ind)
@@ -394,13 +427,18 @@ exponential law. Explicitly state a noise reference for your user target \
         if len(ind)==0:
             return np.zeros(len(model))
         ind = self.rstate.choice(ind)
-        psi2amp[ind] = self.rstate.uniform(0,0.1)
+        if getattr(self, 'radial', False):
+            # signed gamma draw from the radial prior
+            glo, ghi = self.priors.get('radial', (-0.35, 0.35))
+            psi2amp[ind] = self.rstate.uniform(glo, ghi)
+        else:
+            psi2amp[ind] = self.rstate.uniform(0,0.1)
         psi2azi[ind] = self.rstate.uniform(0,np.pi)
         return np.concatenate((vs_vnoi, z_vnoi, psi2amp, psi2azi))
 
     def _model_azianiso_death(self, model):
         n, vs_vnoi, z_vnoi, psi2amp, psi2azi = Model.split_modelparams(model)
-        ind = np.where(psi2amp>0.)[0]
+        ind = np.where(psi2amp != 0.)[0]
         if len(ind)==0:
             return np.zeros(len(model))
         ind = self.rstate.choice(ind)
@@ -460,8 +498,22 @@ exponential law. Explicitly state a noise reference for your user target \
         _,_, z_vnoi, psi2amp, psi2azi = Model.split_modelparams(model)
         vp, vs, h, psi2amp, psi2azi = Model.get_vp_vs_h(model, self.currentvpvs, self.mantle)
 
-        # check that psi2amp is within the prior range, 0-10% anisotropy (hardcoded currently)
-        if np.any(psi2amp>0.1) or np.any(psi2amp<0.):
+        # check that psi2amp is within the prior range: signed radial gamma bounds when
+        # radial_anisotropy is on, else the azimuthal 0-10% (hardcoded historically)
+        if getattr(self, 'radial', False):
+            glo, ghi = self.priors.get('radial', (-0.35, 0.35))
+            if np.any(psi2amp > ghi) or np.any(psi2amp < glo):
+                return False
+            # Vsh must obey the SAME physical prior as Vsv. Without this, gamma is an escape
+            # hatch: where Vsv rails against priors['vs'][1] the sampler can keep raising gamma
+            # to give Love the velocity Vsv is not allowed to have, manufacturing spurious
+            # positive gamma exactly at the fastest (basement) cells. Diagnosed 2026-07-14:
+            # Vsv pinned at 3.6 while Vsh reached 4.07 (Boettstein) / 4.55 (Riniken).
+            vsmin, vsmax = self.priors['vs']
+            vsh = vs * (1. + psi2amp)
+            if np.any(vsh > vsmax) or np.any(vsh < vsmin):
+                return False
+        elif np.any(psi2amp>0.1) or np.any(psi2amp<0.):
             return False
 
         # check whether nlayers lies within the prior

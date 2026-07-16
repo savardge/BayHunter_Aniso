@@ -33,16 +33,19 @@ extensions = [
 #        language='f77'),
 #    ])
 
-extensions.extend(cythonize(
-    Extension("BayHunter.rfmini", [
-        "src/extensions/rfmini/rfmini.pyx",
-        "src/extensions/rfmini/greens.cpp",
-        "src/extensions/rfmini/model.cpp",
-        "src/extensions/rfmini/pd.cpp",
-        "src/extensions/rfmini/synrf.cpp",
-        "src/extensions/rfmini/wrap.cpp",
-        "src/extensions/rfmini/fork.cpp"],
-        include_dirs=[numpy.get_include()])))
+# rfmini (receiver-function C++ ext) disabled for the surface-wave-only build (2026-07;
+# GS/Claude): it is imported lazily by Targets only for RF targets, and the C++ build is
+# fragile on macOS. Re-enable this block to build RF support.
+# extensions.extend(cythonize(
+#     Extension("BayHunter.rfmini", [
+#         "src/extensions/rfmini/rfmini.pyx",
+#         "src/extensions/rfmini/greens.cpp",
+#         "src/extensions/rfmini/model.cpp",
+#         "src/extensions/rfmini/pd.cpp",
+#         "src/extensions/rfmini/synrf.cpp",
+#         "src/extensions/rfmini/wrap.cpp",
+#         "src/extensions/rfmini/fork.cpp"],
+#         include_dirs=[numpy.get_include()])))
 
 
 setup(
