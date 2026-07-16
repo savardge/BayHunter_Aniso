@@ -55,5 +55,19 @@ done
 # belt-and-braces, and it costs nothing.
 rm -rf "$BH/__pycache__"
 
-echo "deployed $n module(s); __pycache__ cleared"
+# Stamp the commit INTO site-packages. Without this the deployed tree has no provenance at all:
+# it lives outside the repo, so a run importing it cannot discover which commit it came from
+# (site-packages is not a git checkout, and `git -C site-packages rev-parse HEAD` fails). The
+# runner reads this file into the result npz, which is what lets you answer "what code produced
+# this figure?" from the npz alone, months later.
+cat > "$BH/.deploy_info.json" <<JSON
+{
+  "git_sha": "$sha",
+  "dirty": $([ -n "$dirty" ] && echo true || echo false),
+  "source": "$(dirname "$SRC")",
+  "deployed_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+JSON
+
+echo "deployed $n module(s); __pycache__ cleared; .deploy_info.json stamped"
 echo "run 'python check_deploy.py' to confirm"
