@@ -91,12 +91,30 @@ class SingleChain(object):
         self.noisemods = [] if len(self.noiseinds) == 0 else ['noise']
         self.vpvsmods = [] if type(self.priors['vpvs']) == float else ['vpvs']
         if self.initparams['azimuthal_anisotropy']:
+            # WARNING: the azimuthal spike-and-slab trans-D moves are UNVALIDATED. The prior-
+            # recovery oracle (NoisePy-ant test_acceptance.py, 2026-07-16) showed this move set
+            # does not sample its own prior over the layer count under a flat likelihood, and no
+            # variant of the D term in get_acceptance_probability repairs it (see
+            # RADIAL_ACCEPTANCE_AUDIT.md). Do not use azimuthal results until this path gets the
+            # same continuous treatment as radial, or a proper reversible-jump derivation.
             self.anisomods = ['aniso_birth','aniso_death','aniso_ampmod','aniso_dirmod']
         elif self.radial:
-            self.anisomods = ['aniso_birth','aniso_death','aniso_ampmod']  # no azimuth updates
+            # CONTINUOUS gamma (2026-07, CONTINUOUS_ZETA_PLAN.md): every layer carries a signed
+            # gamma that varies like velocity; the only trans-D move is ordinary layer birth/death
+            # (a born layer draws gamma FROM THE PRIOR, so the proposal and prior ratios cancel
+            # and the acceptance stays the vanilla isotropic one -- no aniso_birth/death, no
+            # combinatorial acceptance term). Standard practice (Esteve et al. Vienna Basin;
+            # Tomar 2016; Mordret 2015); retires the broken spike-and-slab acceptance here.
+            self.anisomods = ['aniso_ampmod']
         else:
             self.anisomods = []
         self.modifications = self.modelmods + self.noisemods + self.vpvsmods + self.anisomods
+        # continuous-gamma proposal width: start at 1/10 of the prior range (the old hardcoded
+        # 0.01 was ~40-70 proposal sigmas across the prior => gamma effectively frozen), adapted
+        # by adjust_propdist from the aniso_ampmod acceptance-rate row.
+        if self.radial:
+            glo, ghi = self.priors.get('radial', (-0.35, 0.35))
+            self.gamma_propdist = (ghi - glo) / 10.
 
         nmods = len(self.propdist)
         if self.initparams['azimuthal_anisotropy'] or self.radial:
@@ -170,19 +188,15 @@ class SingleChain(object):
             z_vnoi.sort()
             vs[(z_vnoi>50.)*(vs<4.0)] = 4.0
             psi2amp0 = np.zeros(len(vs))
-            # RADIAL: overdisperse the gamma dimension across chains. All-zero starts mean every
-            # chain must reach the anisotropic mode through aniso_birth acceptance alone, so the
-            # gamma dimension is NOT overdispersed at t=0 and chains can collectively miss a
-            # genuinely anisotropic basin (multimodality risk; see radial-anisotropy notes).
-            # Odd-indexed chains therefore start with a few random gamma!=0 layers, drawn from the
-            # radial prior -- the standard "start from dispersed points" convergence practice.
-            if (self.initparams.get('radial_anisotropy', False)
-                    and self.initparams.get('radial_overdisperse', True)
-                    and (self.chainidx % 2 == 1)):
+            # RADIAL (continuous gamma): initialize EVERY layer's gamma from the prior. Each
+            # chain starts from an independent draw, so the gamma dimension is naturally
+            # overdispersed across chains -- this replaces the old odd-chain
+            # 'radial_overdisperse' special-case, which only existed because all-zero starts
+            # could not reach the anisotropic mode through aniso_birth acceptance (a move that
+            # no longer exists).
+            if self.initparams.get('radial_anisotropy', False):
                 glo, ghi = self.priors.get('radial', (-0.35, 0.35))
-                k = self.rstate.randint(1, max(2, len(vs) // 2 + 1))     # a few layers, not all
-                idx = self.rstate.choice(len(vs), size=min(k, len(vs)), replace=False)
-                psi2amp0[idx] = self.rstate.uniform(glo, ghi, size=len(idx))
+                psi2amp0 = self.rstate.uniform(glo, ghi, size=len(vs))
             model = np.concatenate((vs, z_vnoi, psi2amp0, np.zeros(len(vs))))
 
             if self._validmodel(model):
@@ -347,7 +361,14 @@ exponential law. Explicitly state a noise reference for your user target \
         #if self.fixedvelmodel:
         #    psi2amp_new = np.concatenate((psi2amp,[self.rstate.uniform(0,  0.1)]))
         #else:
-        psi2amp_new = np.concatenate((psi2amp,[0.]))
+        if getattr(self, 'radial', False):
+            # CONTINUOUS gamma: a born layer draws gamma FROM THE PRIOR (birth-from-prior), so
+            # the gamma proposal ratio cancels the gamma prior ratio exactly and the birth/death
+            # acceptance stays the vanilla isotropic log(A)+B+C -- no anisotropy term needed.
+            glo, ghi = self.priors.get('radial', (-0.35, 0.35))
+            psi2amp_new = np.concatenate((psi2amp, [self.rstate.uniform(glo, ghi)]))
+        else:
+            psi2amp_new = np.concatenate((psi2amp,[0.]))
         psi2azi_new = np.concatenate((psi2azi,[self.rstate.uniform(0,np.pi)]))
         
         self.dvs2 = np.square(vs_birth - vs_before)
@@ -362,7 +383,16 @@ exponential law. Explicitly state a noise reference for your user target \
         #if self.fixedvelmodel:
         #    death_candidates = np.arange(len(psi2amp))
         #else:
-        death_candidates = np.where(psi2amp==0.)[0] # only death of isotropic cells
+        if getattr(self, 'radial', False):
+            # CONTINUOUS gamma: every cell carries gamma, so every cell is a death candidate.
+            # The old isotropic-only restriction would leave NO candidates here (gamma is never
+            # exactly 0), so death would never fire and k could only grow. It also has to match
+            # birth for reversibility: birth adds a cell with gamma drawn from the prior, and the
+            # reverse death must be able to remove exactly that cell -- a uniform 1-of-(k+1)
+            # choice, the same as the vanilla isotropic sampler the acceptance ratio assumes.
+            death_candidates = np.arange(len(psi2amp))
+        else:
+            death_candidates = np.where(psi2amp==0.)[0] # only death of isotropic cells
         if len(death_candidates)==0:
             return np.zeros(len(model))
         ind_death = self.rstate.choice(death_candidates)
@@ -395,14 +425,23 @@ exponential law. Explicitly state a noise reference for your user target \
     
     def _model_azianiso_ampchange(self, model):
         n, vs_vnoi, z_vnoi, psi2amp, psi2azi = Model.split_modelparams(model)
-        # anisotropic layers: psi2amp!=0 (radial gamma is SIGNED; azimuthal amps are >=0, so
-        # !=0 is equivalent there)
-        ind = np.where(psi2amp != 0.)[0]
-        if len(ind)==0:
-            return np.zeros(len(model))
-        ind = self.rstate.choice(ind)
-        ampmod = self.rstate.normal(0, 0.01)
-        psi2amp[ind] += ampmod
+        if getattr(self, 'radial', False):
+            # CONTINUOUS gamma: every layer carries gamma, so perturb ANY layer (like vsmod does
+            # for Vs), with a step sized to the prior. The old hardcoded normal(0, 0.01) was
+            # ~40-70 proposal sigmas across the 0.4-0.7-wide radial prior, so gamma was
+            # effectively frozen at wherever it started. gamma_propdist starts at 1/10 of the
+            # prior range and is adapted by adjust_propdist (a symmetric Gaussian step, so
+            # detailed balance is untouched by the width).
+            ind = self.rstate.randint(0, len(psi2amp))
+            psi2amp[ind] += self.rstate.normal(0, self.gamma_propdist)
+        else:
+            # azimuthal spike-and-slab: only anisotropic layers (psi2amp != 0) carry amplitude
+            ind = np.where(psi2amp != 0.)[0]
+            if len(ind)==0:
+                return np.zeros(len(model))
+            ind = self.rstate.choice(ind)
+            ampmod = self.rstate.normal(0, 0.01)
+            psi2amp[ind] += ampmod
         #if self.fixedvelmodel and psi2amp[ind]<0.:
         #    psi2amp[ind] = 1e-5
         return np.concatenate((vs_vnoi, z_vnoi, psi2amp, psi2azi))
@@ -655,6 +694,19 @@ exponential law. Explicitly state a noise reference for your user target \
             else:
                 pass
 
+        # CONTINUOUS gamma (radial): adapt the gamma step from its own acceptance-rate row
+        # (PAR_MAP['aniso_ampmod'] = 6). The loop above stops at len(propfixed) (= 5), so the
+        # aniso rows were never adapted -- with a fixed step that was a mixing bug (see
+        # _model_azianiso_ampchange). Same 5% up/down rule, floored at 1/1000 of the prior range.
+        if getattr(self, 'radial', False) and acceptrate.size > 6:
+            rate = acceptrate[6]
+            glo, ghi = self.priors.get('radial', (-0.35, 0.35))
+            if not np.isnan(rate):
+                if rate < self.acceptance[0]:
+                    self.gamma_propdist = max(self.gamma_propdist * 0.95, (ghi - glo) / 1000.)
+                elif rate > self.acceptance[1]:
+                    self.gamma_propdist = self.gamma_propdist * 1.05
+
     def get_acceptance_probability(self, modify):
         """
         Acceptance probability will be computed dependent on the modification.
@@ -673,13 +725,22 @@ exponential law. Explicitly state a noise reference for your user target \
             alpha = self.targets.proposallikelihood - self.currentlikelihood
             alpha *= 1./self.temperature
 
+        # The extra layer-count term D applies ONLY to the azimuthal spike-and-slab move set,
+        # where birth inserts an isotropic cell but death removes only isotropic cells. NB even
+        # there it is KNOWN WRONG (raw ratio in a log-space alpha, death branch off by one vs
+        # Bodin et al. 2016 eq. E11, and the prior-recovery oracle rejects every variant tried --
+        # see RADIAL_ACCEPTANCE_AUDIT.md); it is retained unchanged only because the azimuthal
+        # path is explicitly unvalidated/out of scope. CONTINUOUS-gamma radial needs NO term:
+        # birth draws gamma from the prior (proposal x prior ratios cancel) and death removes a
+        # uniform 1-of-k cell, so the acceptance is exactly the vanilla isotropic one -- the same
+        # expression as isotropic runs, which the bitwise no-op test protects.
         elif modify in ['birth', ]:
             theta = self.propdist[2]  # Gaussian distribution
             # self.dvs2 = delta vs square = np.square(v'_(k+1) - v_(i))
             A = (theta * np.sqrt(2 * np.pi)) / self.dv
             B = self.dvs2 / (2. * np.square(theta))
             C = self.targets.proposallikelihood - self.currentlikelihood
-            if len(self.anisomods)>0: # see E10 in Bodin et al. 2016 (imaging anisotropic...)
+            if self.initparams['azimuthal_anisotropy']:
                 D = (len(self.currentmodel)/4) / (len(self.currentmodel)/4 + 1)
             else:
                 D = 0
@@ -692,11 +753,11 @@ exponential law. Explicitly state a noise reference for your user target \
             A = self.dv / (theta * np.sqrt(2 * np.pi))
             B = self.dvs2 / (2. * np.square(theta))
             C = self.targets.proposallikelihood - self.currentlikelihood
-            if len(self.anisomods)>0: # see E10 in Bodin et al. 2016 (imaging anisotropic...)
+            if self.initparams['azimuthal_anisotropy']:
                 D = (len(self.currentmodel)/4 + 1) / (len(self.currentmodel)/4)
             else:
                 D = 0
-                
+
             alpha = np.log(A) - B + C * 1./self.temperature + D
 
         return alpha
@@ -754,7 +815,13 @@ exponential law. Explicitly state a noise reference for your user target \
                                         self.vpvsmods)
         else:
             modify = self.rstate.choice(self.modifications)
-            while 'aniso' in modify and self.iiter<-int(self.iter_phase1/2) and not self.fixedvelmodel:
+            # Hold back anisotropy moves for the first half of burn-in ONLY for the azimuthal
+            # spike-and-slab set (let Vs structure settle before layers switch anisotropy on).
+            # Under CONTINUOUS radial gamma this gate would be counterproductive: gamma is a
+            # regular per-layer parameter initialized from the prior, and freezing it half the
+            # burn-in forces Vs to compensate gamma-induced Love misfit it cannot yet correct.
+            while ('aniso' in modify and self.iiter<-int(self.iter_phase1/2)
+                   and not self.fixedvelmodel and not getattr(self, 'radial', False)):
                 modify = self.rstate.choice(self.modifications)
 
         if modify in self.modelmods or modify in self.anisomods:
