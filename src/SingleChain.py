@@ -218,6 +218,14 @@ class SingleChain(object):
             for j, noiseref in enumerate(noiserefs):
                 idx = (4*i)+j
                 noiseprior = self.priors[target.noiseref + noiseref]
+                # PER-TARGET sigma bounds: a list of (lo, hi) pairs -- one per target, in
+                # JointTarget order -- so each curve's hierarchical sigma can be bracketed
+                # around its OWN measured uncertainty (sigma is in absolute velocity units at
+                # the curve's best-measured point, so a single global range cannot express
+                # "within a factor f of the stated errors" for curves whose S_min differ).
+                # A scalar or a single (lo, hi) pair keeps the historical behaviour.
+                if np.ndim(noiseprior) == 2:
+                    noiseprior = tuple(noiseprior[i])
 
                 if j>1 and not target.azimuthal_anisotropic:
                     corrfix[idx] = True
